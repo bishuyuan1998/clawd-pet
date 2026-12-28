@@ -27,9 +27,11 @@ An ultra-lightweight, native Windows WPF desktop pet for **Claude Desktop** & **
   - Stays completely invisible while idle — only appears when a task starts or when clicked.
   - Displays the **real conversation title**, a smoothly spinning 8-ray coral starburst, and a calm 5-second cadence shimmer (`Thinking` / `Running <Tool>` / live reply preview).
   - Hovering over the bubble reveals minimal circular `↩` (Follow up) and `↗` (Open Claude) buttons.
-- **Inline Quick-Reply Composer**:
+- **Inline Quick-Reply Composer & `Tab` Prompt Suggestion**:
   - Click Clawd (or the activity card) to open a sleek inline `Ask Claude…` / `Follow up` pill.
-  - Press `Enter` to send your message straight into Claude Desktop (automatically restores Claude if minimized, and cleanly preserves your clipboard and cursor position).
+  - **Silent Zero-Mouse Delivery**: Uses standard Windows UI Automation (`ValuePattern` + `InvokePattern`) to write directly into Claude Desktop's `Prompt` box and click `Send` in the background — zero cursor hijacking, zero clipboard touching, zero window popping.
+  - **Live Prompt Suggestion + `Tab` Accept**: Syncs the active Claude tab's title and live prompt suggestion right into the `Follow up` placeholder with a subtle `Tab` badge — press `Tab` (or click `Tab`) to accept into the input box, then `Enter` to send.
+  - **Clean Latest-Line Summary**: Displays the final meaningful line of Claude's latest reply (stripping Markdown noise) rather than a truncated middle excerpt.
 - **Coupled Lifecycle + Independent Hide**:
   - Stays visible on desktop even when Claude Desktop is minimized.
   - Auto-shows when Claude opens and auto-hides when Claude exits (`Follow Claude Lifecycle`, toggleable from tray).
@@ -61,7 +63,7 @@ Run `dist\ClawdPet.exe` — Clawd appears in the bottom-right corner above the t
 | **Drag Clawd** | Move anywhere on desktop with pendulum tilt & drop bounce (position auto-saved) |
 | **Right-click Clawd** | `Open Claude` / `Reset position` / `Hide Clawd` |
 | **System Tray Icon** | `Show / Hide Clawd`, `Follow Claude Lifecycle`, `Start with Windows`, `Quit` |
-| **Enter / Esc in Bubble** | Send message directly to Claude / collapse bubble |
+| **Tab / Enter / Esc in Bubble** | Accept prompt suggestion / send silently to Claude / collapse bubble |
 
 ---
 
@@ -75,6 +77,7 @@ If you supply `--status-url`, your endpoint should return HTTP `200` JSON:
   "title": "Conversation title",
   "tool": "",
   "snippet": "",
+  "suggestion": "",
   "elapsed_s": 4.2,
   "idle_s": 0.0,
   "req_id": 1

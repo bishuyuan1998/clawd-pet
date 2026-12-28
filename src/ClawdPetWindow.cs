@@ -1,8 +1,10 @@
 using System;
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -50,6 +52,10 @@ namespace ClawdPet
         private string _title = "";
         private string _tool = "";
         private string _snippet = "";
+        private string _suggestion = "";
+        private string _uiaTitle = "";
+        private string _uiaSuggestion = "";
+        private DateTime _lastUiaReadAt = DateTime.MinValue;
         private double _elapsedS = 0.0;
         private double _idleS = 0.0;
         private long _lastSeq = 0;
@@ -526,6 +532,7 @@ namespace ClawdPet
                     _pollBusy = false;
                     if (snap == null) return;
 
+                    bool newTurn = (snap.RequestSeq > _lastSeq && snap.RequestSeq > 0);
                     bool justFinished =
                         snap.State == "done" &&
                         _state != "done" &&
@@ -536,7 +543,16 @@ namespace ClawdPet
                     _state = snap.State;
                     if (!string.IsNullOrEmpty(snap.Title)) _title = snap.Title;
                     _tool = snap.Tool ?? "";
-                    if (!string.IsNullOrEmpty(snap.Snippet)) _snippet = snap.Snippet;
+                    if (newTurn)
+                    {
+                        _snippet = snap.Snippet ?? "";
+                        _suggestion = snap.Suggestion ?? "";
+                    }
+                    else
+                    {
+                        if (!string.IsNullOrEmpty(snap.Snippet)) _snippet = snap.Snippet;
+                        if (snap.Suggestion != null) _suggestion = snap.Suggestion;
+                    }
                     _elapsedS = snap.ElapsedSeconds;
                     _idleS = snap.IdleSeconds;
                     if (snap.RequestSeq > _lastSeq) _lastSeq = snap.RequestSeq;
@@ -551,6 +567,23 @@ namespace ClawdPet
 
                     UpdateStatusUi();
                 }));
+
+                // Lightweight read-only UIA sync (every 2.5s) to align title & live prompt suggestion with active Claude tab
+                if ((DateTime.Now - _lastUiaReadAt).TotalSeconds >= 2.5)
+                {
+                    _lastUiaReadAt = DateTime.Now;
+                    string uTitle, uSug;
+                    if (TryReadClaudeUiaHeader(out uTitle, out uSug))
+                    {
+                        Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            bool changed = false;
+                            if (!string.IsNullOrEmpty(uTitle) && uTitle != _uiaTitle) { _uiaTitle = uTitle; changed = true; }
+                            if (uSug != null && uSug != _uiaSuggestion) { _uiaSuggestion = uSug; changed = true; }
+                            if (changed) UpdateStatusUi();
+                        }));
+                    }
+                }
             });
         }
 
@@ -574,7 +607,8 @@ namespace ClawdPet
                 return;
             }
 
-            string title = string.IsNullOrEmpty(_title) ? "Claude" : _title.Trim();
+            string rawTitle = !string.IsNullOrEmpty(_uiaTitle) ? _uiaTitle : (!string.IsNullOrEmpty(_title) ? _title : "Claude");
+            string title = rawTitle.Trim();
             if (title.Length > 48) title = title.Substring(0, 48) + "…";
 
             string inlineIcon = "";
@@ -604,9 +638,7 @@ namespace ClawdPet
             {
                 if (hasSnippet)
                 {
-                    string s = _snippet.Trim().Replace("\r", " ").Replace("\n", " ");
-                    if (s.Length > 92) s = "…" + s.Substring(s.Length - 92);
-                    subtitle = s;
+                    subtitle = ExtractLatestReplyLine(_snippet, 92);
                 }
                 else
                 {
@@ -620,9 +652,7 @@ namespace ClawdPet
                 iconColor = "#30D158";
                 if (hasSnippet)
                 {
-                    string s = _snippet.Trim().Replace("\r", " ").Replace("\n", " ");
-                    if (s.Length > 96) s = s.Substring(0, 96) + "…";
-                    subtitle = s;
+                    subtitle = ExtractLatestReplyLine(_snippet, 96);
                 }
                 else
                 {
@@ -637,6 +667,7 @@ namespace ClawdPet
             }
 
             double w = ActualWidth > 10 ? ActualWidth : 96;
+            string liveSug = working ? "" : (!string.IsNullOrEmpty(_uiaSuggestion) ? _uiaSuggestion : _suggestion);
             _bubbleWin.UpdateContent(
                 showStatusSection,
                 _bubbleOpen,
@@ -645,9 +676,169 @@ namespace ClawdPet
                 iconColor,
                 subtitle,
                 useShimmer,
+                liveSug,
                 Left + w - 8,
                 Top + 6,
                 _bubbleOpenedAt);
+        }
+
+        private static string ExtractLatestReplyLine(string raw, int maxLen)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string[] lines = raw.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
+            string picked = "";
+            for (int i = lines.Length - 1; i >= 0; i--)
+            {
+                string ln = lines[i].Trim();
+                if (string.IsNullOrEmpty(ln)) continue;
+                if (ln.StartsWith("```") || ln == "---" || ln == "***") continue;
+                ln = Regex.Replace(ln, @"^#+\s*", "");
+                ln = ln.Replace("**", "").Replace("`", "").Trim();
+                if (!string.IsNullOrEmpty(ln))
+                {
+                    picked = ln;
+                    break;
+                }
+            }
+            if (string.IsNullOrEmpty(picked))
+                picked = raw.Trim().Replace("\r", " ").Replace("\n", " ");
+            if (picked.Length > maxLen)
+                picked = "…" + picked.Substring(picked.Length - maxLen);
+            return picked;
+        }
+
+        private static bool IsGenericClaudePlaceholder(string s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return true;
+            string low = s.Trim().ToLowerInvariant();
+            return low.Contains("ctrl+enter")
+                || low.StartsWith("reply")
+                || low.StartsWith("ask claude")
+                || low.StartsWith("message claude")
+                || low.StartsWith("how can i help")
+                || low.StartsWith("follow up")
+                || low == "prompt";
+        }
+
+        private static AutomationElement FindClaudePromptEdit(IntPtr hwnd)
+        {
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root == null) return null;
+            var cond = new AndCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                new PropertyCondition(AutomationElement.NameProperty, "Prompt"));
+            return root.FindFirst(TreeScope.Descendants, cond);
+        }
+
+        private static bool TryReadClaudeUiaHeader(out string title, out string suggestion)
+        {
+            title = "";
+            suggestion = null;
+            try
+            {
+                IntPtr hwnd = FindClaudeMainWindow();
+                if (hwnd == IntPtr.Zero || NativeMethods.IsIconic(hwnd)) return false;
+                var root = AutomationElement.FromHandle(hwnd);
+                if (root == null) return false;
+
+                var edit = FindClaudePromptEdit(hwnd);
+                if (edit != null)
+                {
+                    string ht = (edit.Current.HelpText ?? "").Trim();
+                    suggestion = IsGenericClaudePlaceholder(ht) ? "" : ht;
+                }
+
+                var btnCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button);
+                var btns = root.FindAll(TreeScope.Descendants, btnCond);
+                const string suffix = ", rename session";
+                for (int i = 0; i < btns.Count; i++)
+                {
+                    string nm = btns[i].Current.Name ?? "";
+                    if (nm.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) && nm.Length > suffix.Length)
+                    {
+                        title = nm.Substring(0, nm.Length - suffix.Length).Trim();
+                        break;
+                    }
+                }
+                return !string.IsNullOrEmpty(title) || suggestion != null;
+            }
+            catch { return false; }
+        }
+
+        private static AutomationElement FindClaudeSendButton(AutomationElement root, AutomationElement edit)
+        {
+            if (root != null)
+            {
+                var exactSend = new AndCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                    new PropertyCondition(AutomationElement.NameProperty, "Send"));
+                var b = root.FindFirst(TreeScope.Descendants, exactSend);
+                if (b != null && b.Current.IsEnabled) return b;
+            }
+            if (edit != null)
+            {
+                var walker = TreeWalker.ControlViewWalker;
+                AutomationElement container = edit;
+                for (int k = 0; k < 4; k++)
+                {
+                    var p = walker.GetParent(container);
+                    if (p != null) container = p;
+                }
+                var btns = container.FindAll(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                for (int i = 0; i < btns.Count; i++)
+                {
+                    var b = btns[i];
+                    if (!b.Current.IsEnabled) continue;
+                    string nm = (b.Current.Name ?? "").Trim();
+                    string low = nm.ToLowerInvariant();
+                    if (low == "send" || low.StartsWith("send ") || low.Contains("send message")
+                        || low == "submit" || low.StartsWith("submit ")
+                        || low == "queue" || low.StartsWith("queue ")
+                        || nm.Contains("发送"))
+                    {
+                        return b;
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static string TrySendViaUiaSilent(IntPtr hwnd, string msg)
+        {
+            try
+            {
+                var root = AutomationElement.FromHandle(hwnd);
+                if (root == null) return "Claude unavailable";
+
+                var edit = FindClaudePromptEdit(hwnd);
+                if (edit == null)
+                    return NativeMethods.IsIconic(hwnd) ? "Unminimize Claude once" : "Prompt box not found";
+
+                object vpObj;
+                if (!edit.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj)) return "Input not writable";
+                var vp = (ValuePattern)vpObj;
+                if (vp.Current.IsReadOnly) return "Input read-only";
+
+                vp.SetValue(msg);
+
+                for (int attempt = 0; attempt < 6; attempt++)
+                {
+                    Thread.Sleep(80);
+                    var sendBtn = FindClaudeSendButton(root, edit);
+                    if (sendBtn != null)
+                    {
+                        object invObj;
+                        if (sendBtn.TryGetCurrentPattern(InvokePattern.Pattern, out invObj))
+                        {
+                            ((InvokePattern)invObj).Invoke();
+                            return "Sent";
+                        }
+                    }
+                }
+                return "Ready in Claude";
+            }
+            catch { return "Send failed"; }
         }
 
         public static IntPtr FindClaudeMainWindow()
@@ -696,88 +887,21 @@ namespace ClawdPet
                 return;
             }
 
-            if (string.IsNullOrEmpty(_title))
-                _title = msg.Length > 48 ? msg.Substring(0, 48) + "…" : msg;
-            _localNotice = "Sent";
+            _suggestion = "";
+            _uiaSuggestion = "";
+            _localNotice = "Sending…";
             _localNoticeUntil = DateTime.Now.AddSeconds(3);
             ToggleBubble(false);
 
-            string prevClip = null;
-            bool hadPrevClip = false;
-            try
-            {
-                if (Clipboard.ContainsText())
-                {
-                    prevClip = Clipboard.GetText();
-                    hadPrevClip = true;
-                }
-                Clipboard.SetText(msg);
-            }
-            catch { }
-
-            NativeMethods.POINT savedCursor;
-            NativeMethods.GetCursorPos(out savedCursor);
-
             Task.Run(() =>
             {
-                try
+                string notice = TrySendViaUiaSilent(hwnd, msg);
+                Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    bool wasMin = NativeMethods.IsIconic(hwnd);
-                    if (wasMin)
-                    {
-                        NativeMethods.ShowWindow(hwnd, NativeMethods.SW_RESTORE);
-                        Thread.Sleep(240);
-                    }
-                    NativeMethods.SetForegroundWindow(hwnd);
-                    Thread.Sleep(130);
-
-                    NativeMethods.RECT r;
-                    if (NativeMethods.GetWindowRect(hwnd, out r))
-                    {
-                        int w = r.Right - r.Left;
-                        double scale = 1.0;
-                        try
-                        {
-                            uint dpi = NativeMethods.GetDpiForWindow(hwnd);
-                            if (dpi >= 96 && dpi <= 384) scale = dpi / 96.0;
-                        }
-                        catch { }
-
-                        int sidebarPx = (w > (int)(760 * scale)) ? (int)(260 * scale) : 0;
-                        int clickX = r.Left + sidebarPx + (int)((w - sidebarPx) * 0.45);
-                        int clickY = r.Bottom - (int)(74 * scale);
-
-                        NativeMethods.SetCursorPos(clickX, clickY);
-                        Thread.Sleep(35);
-                        NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
-                        NativeMethods.mouse_event(NativeMethods.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
-                        Thread.Sleep(90);
-
-                        NativeMethods.keybd_event(NativeMethods.VK_CONTROL, 0, 0, UIntPtr.Zero);
-                        NativeMethods.keybd_event(NativeMethods.VK_V, 0, 0, UIntPtr.Zero);
-                        NativeMethods.keybd_event(NativeMethods.VK_V, 0, NativeMethods.KEYEVENTF_KEYUP, UIntPtr.Zero);
-                        NativeMethods.keybd_event(NativeMethods.VK_CONTROL, 0, NativeMethods.KEYEVENTF_KEYUP, UIntPtr.Zero);
-                        Thread.Sleep(110);
-
-                        NativeMethods.keybd_event(NativeMethods.VK_RETURN, 0, 0, UIntPtr.Zero);
-                        NativeMethods.keybd_event(NativeMethods.VK_RETURN, 0, NativeMethods.KEYEVENTF_KEYUP, UIntPtr.Zero);
-                        Thread.Sleep(60);
-
-                        NativeMethods.SetCursorPos(savedCursor.X, savedCursor.Y);
-                    }
-                }
-                catch { }
-                finally
-                {
-                    if (hadPrevClip)
-                    {
-                        Thread.Sleep(320);
-                        Dispatcher.BeginInvoke(new Action(() =>
-                        {
-                            try { Clipboard.SetText(prevClip); } catch { }
-                        }));
-                    }
-                }
+                    _localNotice = notice;
+                    _localNoticeUntil = DateTime.Now.AddSeconds(2.5);
+                    UpdateStatusUi();
+                }));
             });
         }
 

@@ -44,7 +44,10 @@ namespace ClawdPet
         private Border _followUpPill;
         private TextBox _inputBox;
         private TextBlock _placeholderText;
+        private Border _tabBadge;
         private Border _sendCircle;
+        private string _suggestion = "";
+        private bool _showStatusMode = false;
 
         public ClawdBubbleWindow(
             Action<string> onSend,
@@ -293,6 +296,7 @@ namespace ClawdPet
             var inGrid = new Grid();
             inGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             inGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            inGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var boxWrap = new Grid();
             _placeholderText = new TextBlock
@@ -301,8 +305,9 @@ namespace ClawdPet
                 FontSize = 13,
                 Foreground = B("#8E8B82"),
                 VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
                 IsHitTestVisible = false,
-                Margin = new Thickness(1, 0, 0, 0)
+                Margin = new Thickness(1, 0, 2, 0)
             };
             _inputBox = new TextBox
             {
@@ -316,15 +321,15 @@ namespace ClawdPet
                 MaxLength = 4000,
                 MinHeight = 24
             };
-            _inputBox.TextChanged += (s, e) =>
-            {
-                bool empty = string.IsNullOrEmpty(_inputBox.Text);
-                _placeholderText.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
-                _sendCircle.Background = empty ? B("#20FFFFFF") : B("#D87656");
-            };
+            _inputBox.TextChanged += (s, e) => RefreshPlaceholderVisual();
             _inputBox.PreviewKeyDown += (s, e) =>
             {
-                if (e.Key == Key.Enter)
+                if (e.Key == Key.Tab && string.IsNullOrEmpty(_inputBox.Text) && !string.IsNullOrEmpty(_suggestion))
+                {
+                    e.Handled = true;
+                    AcceptSuggestion();
+                }
+                else if (e.Key == Key.Enter)
                 {
                     e.Handled = true;
                     SubmitInput();
@@ -339,6 +344,35 @@ namespace ClawdPet
             boxWrap.Children.Add(_inputBox);
             Grid.SetColumn(boxWrap, 0);
             inGrid.Children.Add(boxWrap);
+
+            _tabBadge = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Background = B("#1CFFFFFF"),
+                BorderBrush = B("#2CFFFFFF"),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(5, 1, 5, 1),
+                Height = 19,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(4, 0, 2, 0),
+                Cursor = Cursors.Hand,
+                ToolTip = "Press Tab to accept prompt suggestion",
+                Visibility = Visibility.Collapsed
+            };
+            _tabBadge.Child = new TextBlock
+            {
+                Text = "Tab",
+                FontSize = 10,
+                FontWeight = FontWeights.Medium,
+                Foreground = B("#B0ADA4"),
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
+            _tabBadge.MouseLeftButtonDown += (s, e) => { e.Handled = true; AcceptSuggestion(); };
+            _tabBadge.MouseEnter += (s, e) => _tabBadge.Background = B("#2EFFFFFF");
+            _tabBadge.MouseLeave += (s, e) => _tabBadge.Background = B("#1CFFFFFF");
+            Grid.SetColumn(_tabBadge, 1);
+            inGrid.Children.Add(_tabBadge);
 
             _sendCircle = new Border
             {
@@ -360,7 +394,7 @@ namespace ClawdPet
                 Margin = new Thickness(0, -1, 0, 0)
             };
             _sendCircle.MouseLeftButtonDown += (s, e) => { e.Handled = true; SubmitInput(); };
-            Grid.SetColumn(_sendCircle, 1);
+            Grid.SetColumn(_sendCircle, 2);
             inGrid.Children.Add(_sendCircle);
 
             _followUpPill.Child = inGrid;
@@ -396,11 +430,32 @@ namespace ClawdPet
             return b;
         }
 
+        private void AcceptSuggestion()
+        {
+            if (string.IsNullOrEmpty(_suggestion)) return;
+            _inputBox.Text = _suggestion;
+            _inputBox.CaretIndex = _inputBox.Text.Length;
+            _inputBox.Focus();
+            RefreshPlaceholderVisual();
+        }
+
+        private void RefreshPlaceholderVisual()
+        {
+            bool empty = string.IsNullOrEmpty(_inputBox.Text);
+            bool hasSug = !string.IsNullOrEmpty(_suggestion);
+            _placeholderText.Text = hasSug ? _suggestion : (_showStatusMode ? "Follow up" : "Ask Claude…");
+            _placeholderText.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+            _tabBadge.Visibility = (empty && hasSug) ? Visibility.Visible : Visibility.Collapsed;
+            _sendCircle.Background = empty ? B("#20FFFFFF") : B("#D87656");
+        }
+
         private void SubmitInput()
         {
             string t = (_inputBox.Text ?? "").Trim();
             if (string.IsNullOrEmpty(t)) return;
             _inputBox.Text = "";
+            _suggestion = "";
+            RefreshPlaceholderVisual();
             _onSend(t);
         }
 
@@ -436,12 +491,15 @@ namespace ClawdPet
             string iconColor,
             string subtitle,
             bool useShimmer,
+            string suggestion,
             double anchorRightX,
             double anchorBottomY,
             DateTime openedAt)
         {
             bool wasComposer = _composerOpen;
             _composerOpen = composerOpen;
+            _showStatusMode = showStatus;
+            _suggestion = (suggestion ?? "").Trim();
             _composerOpenedAt = openedAt;
             _anchorRightX = anchorRightX;
             _anchorBottomY = anchorBottomY;
@@ -478,7 +536,6 @@ namespace ClawdPet
                 _followUpPill.Background = Brushes.Transparent;
                 _followUpPill.Margin = new Thickness(0);
                 _followUpPill.Padding = new Thickness(14, 6, 6, 6);
-                _placeholderText.Text = "Ask Claude…";
             }
             else if (composerOpen)
             {
@@ -488,7 +545,6 @@ namespace ClawdPet
                 _followUpPill.Background = B("#2C2C2E");
                 _followUpPill.Margin = new Thickness(14, 0, 14, 14);
                 _followUpPill.Padding = new Thickness(12, 6, 6, 6);
-                _placeholderText.Text = "Follow up";
             }
             else
             {
@@ -496,6 +552,7 @@ namespace ClawdPet
                 _rimBorder.CornerRadius = new CornerRadius(28);
                 _sheenOverlay.CornerRadius = new CornerRadius(27);
             }
+            RefreshPlaceholderVisual();
 
             if (!IsVisible) Show();
             Reposition();

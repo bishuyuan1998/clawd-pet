@@ -15,6 +15,7 @@ namespace ClawdPet
         public string Title = "";
         public string Tool = "";
         public string Snippet = "";
+        public string Suggestion = "";
         public double ElapsedSeconds = 0.0;
         public double IdleSeconds = 0.0;
         public long RequestSeq = 0;
@@ -80,6 +81,7 @@ namespace ClawdPet
                     snap.Title = !string.IsNullOrEmpty(title) ? title : prompt;
                     if (d.ContainsKey("tool") && d["tool"] != null) snap.Tool = d["tool"].ToString();
                     if (d.ContainsKey("snippet") && d["snippet"] != null) snap.Snippet = d["snippet"].ToString();
+                    if (d.ContainsKey("suggestion") && d["suggestion"] != null) snap.Suggestion = d["suggestion"].ToString();
                     if (d.ContainsKey("elapsed_s") && d["elapsed_s"] != null)
                         double.TryParse(d["elapsed_s"].ToString(), NumberStyles.Any, CultureInfo.InvariantCulture, out snap.ElapsedSeconds);
                     if (d.ContainsKey("idle_s") && d["idle_s"] != null)

@@ -18,6 +18,8 @@ echo Building dist\ClawdPet.exe ...
     /r:"%WPF%\PresentationCore.dll" ^
     /r:"%WPF%\PresentationFramework.dll" ^
     /r:"%WPF%\WindowsBase.dll" ^
+    /r:"%WPF%\UIAutomationClient.dll" ^
+    /r:"%WPF%\UIAutomationTypes.dll" ^
     /r:System.Xaml.dll ^
     /r:System.Windows.Forms.dll ^
     /r:System.Drawing.dll ^
