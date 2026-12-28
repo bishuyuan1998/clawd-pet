@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -11,54 +12,90 @@ using System.Windows.Threading;
 namespace ClawdPet
 {
     /// <summary>
-    /// Minimalist anti-aliased dark-glass activity pill &amp; inline quick-reply bubble.
-    /// Features a spinning 8-ray coral starburst, 5-second cadence shimmer sweep,
-    /// hover-reveal circular action controls, and inline Follow-up / Ask Claude composer.
+    /// Native WPF Multi-Task Notification Stack &amp; Liquid-Glass Activity Pill.
+    /// Supports single task pill, collapsed peeking card deck (2+ tasks), expanded vertical stack
+    /// (up to 4 visible cards with smooth wheel scrolling), per-card inline Follow-up with Tab prompt
+    /// suggestion, dismiss / mark-read controls, and idle QuickChat pill.
     /// </summary>
     internal sealed class ClawdBubbleWindow : Window
     {
-        private readonly Action<string> _onSend;
-        private readonly Action _onOpenClaude;
-        private readonly Action _onRequestComposer;
+        private const int MaxVisibleCards = 4;
+
+        private readonly Action<string, string, string> _onSend;
+        private readonly Action<string, long, string, bool> _onOpenClaude;
+        private readonly Action<string> _onRequestComposer;
         private readonly Action _onCollapseComposer;
+        private readonly Action<bool> _onToggleStack;
+        private readonly Action<string, long> _onDismissTask;
 
         private bool _forceClosing = false;
         private bool _composerOpen = false;
+        private string _composerSessionKey = null;
+        private bool _stackExpanded = false;
+        private int _totalTaskCount = 0;
+        private int _scrollOffset = 0;
         private DateTime _composerOpenedAt = DateTime.MinValue;
         private double _anchorRightX = 0;
         private double _anchorBottomY = 0;
         private double _shimmerPhase = 0.0;
-
-        private Border _rimBorder;
-        private Border _sheenOverlay;
-        private Grid _statusBlock;
-        private Canvas _starburstCanvas;
-        private RotateTransform _starburstRotate;
         private double _starAngle = 0.0;
-        private TextBlock _inlineIconText;
-        private TextBlock _titleText;
-        private TextBlock _subtitleText;
-        private LinearGradientBrush _shimmerBrush;
-        private StackPanel _hoverActions;
+        private List<ClawdTaskItem> _lastTasks = new List<ClawdTaskItem>();
 
-        private Border _followUpPill;
-        private TextBox _inputBox;
-        private TextBlock _placeholderText;
-        private Border _tabBadge;
-        private Border _sendCircle;
-        private string _suggestion = "";
-        private bool _showStatusMode = false;
+        private StackPanel _rootStack;
+        private Grid _deckHost;
+        private Border _deckBack2;
+        private Border _deckBack1;
+        private StackPanel _cardsPanel;
+        private readonly CardSlot[] _slots = new CardSlot[MaxVisibleCards];
+
+        // Idle QuickChat pill (280px, radius 20)
+        private Border _quickChatRim;
+        private TextBox _quickInputBox;
+        private TextBlock _quickPlaceholder;
+        private Border _quickSendCircle;
+
+        private sealed class CardSlot
+        {
+            public Border Rim;
+            public Border Sheen;
+            public Grid StatusBlock;
+            public Canvas StarburstCanvas;
+            public RotateTransform StarburstRotate;
+            public TextBlock InlineIconText;
+            public TextBlock TitleText;
+            public TextBlock SubtitleText;
+            public LinearGradientBrush ShimmerBrush;
+            public StackPanel HoverActions;
+            public Border DismissBtn;
+            public Border FollowUpPill;
+            public TextBox InputBox;
+            public TextBlock PlaceholderText;
+            public Border TabBadge;
+            public Border SendCircle;
+
+            public string SessionKey = "";
+            public string Title = "Claude";
+            public long RequestSeq = 0;
+            public string Suggestion = "";
+            public bool IsWorking = false;
+            public bool UseShimmer = false;
+            public bool ComposerActive = false;
+        }
 
         public ClawdBubbleWindow(
-            Action<string> onSend,
-            Action onOpenClaude,
-            Action onRequestComposer,
-            Action onCollapseComposer)
+            Action<string, string, string> onSend,
+            Action<string, long, string, bool> onOpenClaude,
+            Action<string> onRequestComposer,
+            Action onCollapseComposer,
+            Action<bool> onToggleStack,
+            Action<string, long> onDismissTask)
         {
             _onSend = onSend;
             _onOpenClaude = onOpenClaude;
             _onRequestComposer = onRequestComposer;
             _onCollapseComposer = onCollapseComposer;
+            _onToggleStack = onToggleStack;
+            _onDismissTask = onDismissTask;
 
             Title = "Clawd Bubble";
             WindowStyle = WindowStyle.None;
@@ -76,6 +113,7 @@ namespace ClawdPet
             BuildBubbleUi();
 
             SizeChanged += (s, e) => Reposition();
+            PreviewMouseWheel += OnBubbleMouseWheel;
             Deactivated += (s, e) =>
             {
                 if (_composerOpen && (DateTime.Now - _composerOpenedAt).TotalMilliseconds > 260)
@@ -106,22 +144,114 @@ namespace ClawdPet
             base.OnClosing(e);
         }
 
-        private void BuildBubbleUi()
+        public void EnsureTopmost()
         {
-            var outerRim = new LinearGradientBrush
+            try
             {
-                StartPoint = new Point(0, 0),
-                EndPoint = new Point(0, 1)
-            };
+                if (!IsVisible) return;
+                var hwnd = new WindowInteropHelper(this).Handle;
+                if (hwnd != IntPtr.Zero)
+                {
+                    NativeMethods.SetWindowPos(
+                        hwnd,
+                        NativeMethods.HWND_TOPMOST,
+                        0, 0, 0, 0,
+                        NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+                }
+            }
+            catch { }
+        }
+
+        private static LinearGradientBrush MakeOuterRimBrush()
+        {
+            var outerRim = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
             outerRim.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#33FFFFFF"), 0.0));
             outerRim.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#1FFFFFFF"), 0.12));
             outerRim.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#1FFFFFFF"), 0.88));
             outerRim.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#14FFFFFF"), 1.0));
             outerRim.Freeze();
+            return outerRim;
+        }
 
-            _rimBorder = new Border
+        private static LinearGradientBrush MakeInnerBevelBrush()
+        {
+            var bevelBrush = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+            bevelBrush.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#18FFFFFF"), 0.0));
+            bevelBrush.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#00FFFFFF"), 0.14));
+            bevelBrush.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#00FFFFFF"), 0.88));
+            bevelBrush.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#0AFFFFFF"), 1.0));
+            bevelBrush.Freeze();
+            return bevelBrush;
+        }
+
+        private void BuildBubbleUi()
+        {
+            var outerRim = MakeOuterRimBrush();
+            var bevelBrush = MakeInnerBevelBrush();
+
+            _rootStack = new StackPanel
             {
-                Margin = new Thickness(18, 14, 18, 18),
+                Margin = new Thickness(18, 12, 18, 18)
+            };
+
+            _deckHost = new Grid();
+
+            // Collapsed stack backing layer 2 (peeking 12px above top when 3+ tasks & collapsed)
+            _deckBack2 = new Border
+            {
+                Width = 298,
+                Height = 36,
+                CornerRadius = new CornerRadius(22),
+                Background = B("#881B1B1D"),
+                BorderBrush = B("#16FFFFFF"),
+                BorderThickness = new Thickness(1),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Top,
+                Cursor = Cursors.Hand,
+                Visibility = Visibility.Collapsed
+            };
+            _deckBack2.MouseLeftButtonDown += (s, e) => { e.Handled = true; _onToggleStack(true); };
+            _deckHost.Children.Add(_deckBack2);
+
+            // Collapsed stack backing layer 1 (peeking 6px above top when 2+ tasks & collapsed)
+            _deckBack1 = new Border
+            {
+                Width = 314,
+                Height = 40,
+                CornerRadius = new CornerRadius(24),
+                Background = B("#C21E1E20"),
+                BorderBrush = B("#22FFFFFF"),
+                BorderThickness = new Thickness(1),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Top,
+                Cursor = Cursors.Hand,
+                Visibility = Visibility.Collapsed
+            };
+            _deckBack1.MouseLeftButtonDown += (s, e) => { e.Handled = true; _onToggleStack(true); };
+            _deckHost.Children.Add(_deckBack1);
+
+            _cardsPanel = new StackPanel();
+            for (int i = 0; i < MaxVisibleCards; i++)
+            {
+                _slots[i] = BuildCardSlot(outerRim, bevelBrush);
+                _slots[i].Rim.Visibility = Visibility.Collapsed;
+                _cardsPanel.Children.Add(_slots[i].Rim);
+            }
+            _deckHost.Children.Add(_cardsPanel);
+            _rootStack.Children.Add(_deckHost);
+
+            BuildQuickChatPill(outerRim, bevelBrush);
+            _rootStack.Children.Add(_quickChatRim);
+
+            Content = _rootStack;
+        }
+
+        private CardSlot BuildCardSlot(LinearGradientBrush outerRim, LinearGradientBrush bevelBrush)
+        {
+            var slot = new CardSlot();
+
+            slot.Rim = new Border
+            {
                 CornerRadius = new CornerRadius(28),
                 Background = B("#E6202020"),
                 BorderBrush = outerRim,
@@ -137,43 +267,39 @@ namespace ClawdPet
             };
 
             var innerHost = new Grid();
-            var bevelBrush = new LinearGradientBrush
-            {
-                StartPoint = new Point(0, 0),
-                EndPoint = new Point(0, 1)
-            };
-            bevelBrush.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#18FFFFFF"), 0.0));
-            bevelBrush.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#00FFFFFF"), 0.14));
-            bevelBrush.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#00FFFFFF"), 0.88));
-            bevelBrush.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#0AFFFFFF"), 1.0));
-            bevelBrush.Freeze();
-
-            _sheenOverlay = new Border
+            slot.Sheen = new Border
             {
                 CornerRadius = new CornerRadius(27),
                 BorderBrush = bevelBrush,
                 BorderThickness = new Thickness(1),
                 IsHitTestVisible = false
             };
-            innerHost.Children.Add(_sheenOverlay);
+            innerHost.Children.Add(slot.Sheen);
 
-            var stack = new StackPanel();
+            var cardStack = new StackPanel();
 
-            // Activity header block (330px x 56px min)
-            _statusBlock = new Grid
+            slot.StatusBlock = new Grid
             {
                 MinHeight = 56,
                 Background = Brushes.Transparent,
                 Cursor = Cursors.Hand
             };
-            _statusBlock.MouseEnter += (s, e) => { _hoverActions.Opacity = 1.0; _hoverActions.IsHitTestVisible = true; };
-            _statusBlock.MouseLeave += (s, e) => { _hoverActions.Opacity = 0.0; _hoverActions.IsHitTestVisible = false; };
-            _statusBlock.MouseLeftButtonDown += (s, e) =>
+            slot.StatusBlock.MouseEnter += (s, e) => { slot.HoverActions.Opacity = 1.0; slot.HoverActions.IsHitTestVisible = true; };
+            slot.StatusBlock.MouseLeave += (s, e) => { slot.HoverActions.Opacity = 0.0; slot.HoverActions.IsHitTestVisible = false; };
+            slot.StatusBlock.MouseLeftButtonDown += (s, e) =>
             {
-                if (!_composerOpen)
+                e.Handled = true;
+                if (_totalTaskCount > 1 && !_stackExpanded && !slot.ComposerActive)
                 {
-                    e.Handled = true;
-                    _onRequestComposer();
+                    _onToggleStack(true);
+                }
+                else if (slot.ComposerActive)
+                {
+                    _onCollapseComposer();
+                }
+                else
+                {
+                    _onRequestComposer(slot.SessionKey);
                 }
             };
 
@@ -184,7 +310,7 @@ namespace ClawdPet
             };
 
             var titleRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            _starburstCanvas = new Canvas
+            slot.StarburstCanvas = new Canvas
             {
                 Width = 14,
                 Height = 14,
@@ -192,10 +318,10 @@ namespace ClawdPet
                 VerticalAlignment = VerticalAlignment.Center,
                 Visibility = Visibility.Collapsed
             };
-            _starburstRotate = new RotateTransform(0, 7.0, 7.0);
-            _starburstCanvas.RenderTransform = _starburstRotate;
+            slot.StarburstRotate = new RotateTransform(0, 7.0, 7.0);
+            slot.StarburstCanvas.RenderTransform = slot.StarburstRotate;
             var starBrush = B("#D87656");
-            for (int i = 0; i < 4; i++)
+            for (int r = 0; r < 4; r++)
             {
                 var ray = new Rectangle
                 {
@@ -204,14 +330,14 @@ namespace ClawdPet
                     RadiusX = 0.85,
                     RadiusY = 0.85,
                     Fill = starBrush,
-                    RenderTransform = new RotateTransform(i * 45.0, 0.875, 5.6)
+                    RenderTransform = new RotateTransform(r * 45.0, 0.875, 5.6)
                 };
                 Canvas.SetLeft(ray, 7.0 - 0.875);
                 Canvas.SetTop(ray, 7.0 - 5.6);
-                _starburstCanvas.Children.Add(ray);
+                slot.StarburstCanvas.Children.Add(ray);
             }
 
-            _inlineIconText = new TextBlock
+            slot.InlineIconText = new TextBlock
             {
                 Text = "",
                 FontSize = 12,
@@ -221,7 +347,7 @@ namespace ClawdPet
                 VerticalAlignment = VerticalAlignment.Center,
                 Visibility = Visibility.Collapsed
             };
-            _titleText = new TextBlock
+            slot.TitleText = new TextBlock
             {
                 Text = "Claude",
                 FontSize = 13,
@@ -229,23 +355,19 @@ namespace ClawdPet
                 FontWeight = FontWeights.Bold,
                 Foreground = B("#F5F5F5"),
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                MaxWidth = 270,
+                MaxWidth = 266,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            titleRow.Children.Add(_starburstCanvas);
-            titleRow.Children.Add(_inlineIconText);
-            titleRow.Children.Add(_titleText);
+            titleRow.Children.Add(slot.StarburstCanvas);
+            titleRow.Children.Add(slot.InlineIconText);
+            titleRow.Children.Add(slot.TitleText);
 
-            _shimmerBrush = new LinearGradientBrush
-            {
-                StartPoint = new Point(0, 0.5),
-                EndPoint = new Point(1, 0.5)
-            };
-            _shimmerBrush.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#9E9E9E"), 0.0));
-            _shimmerBrush.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#F5F5F5"), 0.14));
-            _shimmerBrush.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#9E9E9E"), 0.28));
+            slot.ShimmerBrush = new LinearGradientBrush { StartPoint = new Point(0, 0.5), EndPoint = new Point(1, 0.5) };
+            slot.ShimmerBrush.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#9E9E9E"), 0.0));
+            slot.ShimmerBrush.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#F5F5F5"), 0.14));
+            slot.ShimmerBrush.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#9E9E9E"), 0.28));
 
-            _subtitleText = new TextBlock
+            slot.SubtitleText = new TextBlock
             {
                 Text = "Thinking",
                 FontSize = 13,
@@ -258,11 +380,11 @@ namespace ClawdPet
                 TextTrimming = TextTrimming.CharacterEllipsis
             };
             textStack.Children.Add(titleRow);
-            textStack.Children.Add(_subtitleText);
-            _statusBlock.Children.Add(textStack);
+            textStack.Children.Add(slot.SubtitleText);
+            slot.StatusBlock.Children.Add(textStack);
 
             // Hover-reveal 32x32 circular glass controls
-            _hoverActions = new StackPanel
+            slot.HoverActions = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 HorizontalAlignment = HorizontalAlignment.Right,
@@ -273,19 +395,24 @@ namespace ClawdPet
             };
             var btnReply = MakeCircleAction("↩", "Follow up", () =>
             {
-                if (_composerOpen) _onCollapseComposer();
-                else _onRequestComposer();
+                if (slot.ComposerActive) _onCollapseComposer();
+                else _onRequestComposer(slot.SessionKey);
             });
             btnReply.Margin = new Thickness(0, 0, 8, 0);
-            var btnOpen = MakeCircleAction("↗", "Open Claude", () => _onOpenClaude());
-            _hoverActions.Children.Add(btnReply);
-            _hoverActions.Children.Add(btnOpen);
-            _statusBlock.Children.Add(_hoverActions);
+            var btnOpen = MakeCircleAction("↗", "Open Claude", () => _onOpenClaude(slot.SessionKey, slot.RequestSeq, slot.Title, !slot.IsWorking));
+            slot.DismissBtn = MakeCircleAction("×", "Dismiss", () => _onDismissTask(slot.SessionKey, slot.RequestSeq));
+            slot.DismissBtn.Margin = new Thickness(8, 0, 0, 0);
+            slot.DismissBtn.Visibility = Visibility.Collapsed;
 
-            stack.Children.Add(_statusBlock);
+            slot.HoverActions.Children.Add(btnReply);
+            slot.HoverActions.Children.Add(btnOpen);
+            slot.HoverActions.Children.Add(slot.DismissBtn);
+            slot.StatusBlock.Children.Add(slot.HoverActions);
 
-            // Inline Follow-up / Ask Claude pill composer
-            _followUpPill = new Border
+            cardStack.Children.Add(slot.StatusBlock);
+
+            // Inline Follow-up composer pill
+            slot.FollowUpPill = new Border
             {
                 CornerRadius = new CornerRadius(24),
                 Background = B("#2C2C2E"),
@@ -299,7 +426,7 @@ namespace ClawdPet
             inGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var boxWrap = new Grid();
-            _placeholderText = new TextBlock
+            slot.PlaceholderText = new TextBlock
             {
                 Text = "Follow up",
                 FontSize = 13,
@@ -309,7 +436,7 @@ namespace ClawdPet
                 IsHitTestVisible = false,
                 Margin = new Thickness(1, 0, 2, 0)
             };
-            _inputBox = new TextBox
+            slot.InputBox = new TextBox
             {
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
@@ -321,18 +448,18 @@ namespace ClawdPet
                 MaxLength = 4000,
                 MinHeight = 24
             };
-            _inputBox.TextChanged += (s, e) => RefreshPlaceholderVisual();
-            _inputBox.PreviewKeyDown += (s, e) =>
+            slot.InputBox.TextChanged += (s, e) => RefreshSlotPlaceholder(slot);
+            slot.InputBox.PreviewKeyDown += (s, e) =>
             {
-                if (e.Key == Key.Tab && string.IsNullOrEmpty(_inputBox.Text) && !string.IsNullOrEmpty(_suggestion))
+                if (e.Key == Key.Tab && string.IsNullOrEmpty(slot.InputBox.Text) && !string.IsNullOrEmpty(slot.Suggestion))
                 {
                     e.Handled = true;
-                    AcceptSuggestion();
+                    AcceptSlotSuggestion(slot);
                 }
                 else if (e.Key == Key.Enter)
                 {
                     e.Handled = true;
-                    SubmitInput();
+                    SubmitSlotInput(slot);
                 }
                 else if (e.Key == Key.Escape)
                 {
@@ -340,12 +467,12 @@ namespace ClawdPet
                     _onCollapseComposer();
                 }
             };
-            boxWrap.Children.Add(_placeholderText);
-            boxWrap.Children.Add(_inputBox);
+            boxWrap.Children.Add(slot.PlaceholderText);
+            boxWrap.Children.Add(slot.InputBox);
             Grid.SetColumn(boxWrap, 0);
             inGrid.Children.Add(boxWrap);
 
-            _tabBadge = new Border
+            slot.TabBadge = new Border
             {
                 CornerRadius = new CornerRadius(5),
                 Background = B("#1CFFFFFF"),
@@ -359,7 +486,7 @@ namespace ClawdPet
                 ToolTip = "Press Tab to accept prompt suggestion",
                 Visibility = Visibility.Collapsed
             };
-            _tabBadge.Child = new TextBlock
+            slot.TabBadge.Child = new TextBlock
             {
                 Text = "Tab",
                 FontSize = 10,
@@ -368,13 +495,13 @@ namespace ClawdPet
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Center
             };
-            _tabBadge.MouseLeftButtonDown += (s, e) => { e.Handled = true; AcceptSuggestion(); };
-            _tabBadge.MouseEnter += (s, e) => _tabBadge.Background = B("#2EFFFFFF");
-            _tabBadge.MouseLeave += (s, e) => _tabBadge.Background = B("#1CFFFFFF");
-            Grid.SetColumn(_tabBadge, 1);
-            inGrid.Children.Add(_tabBadge);
+            slot.TabBadge.MouseLeftButtonDown += (s, e) => { e.Handled = true; AcceptSlotSuggestion(slot); };
+            slot.TabBadge.MouseEnter += (s, e) => slot.TabBadge.Background = B("#2EFFFFFF");
+            slot.TabBadge.MouseLeave += (s, e) => slot.TabBadge.Background = B("#1CFFFFFF");
+            Grid.SetColumn(slot.TabBadge, 1);
+            inGrid.Children.Add(slot.TabBadge);
 
-            _sendCircle = new Border
+            slot.SendCircle = new Border
             {
                 Width = 26,
                 Height = 26,
@@ -383,7 +510,7 @@ namespace ClawdPet
                 Cursor = Cursors.Hand,
                 Margin = new Thickness(6, 0, 0, 0)
             };
-            _sendCircle.Child = new TextBlock
+            slot.SendCircle.Child = new TextBlock
             {
                 Text = "↑",
                 FontSize = 12.5,
@@ -393,16 +520,100 @@ namespace ClawdPet
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, -1, 0, 0)
             };
-            _sendCircle.MouseLeftButtonDown += (s, e) => { e.Handled = true; SubmitInput(); };
-            Grid.SetColumn(_sendCircle, 2);
-            inGrid.Children.Add(_sendCircle);
+            slot.SendCircle.MouseLeftButtonDown += (s, e) => { e.Handled = true; SubmitSlotInput(slot); };
+            Grid.SetColumn(slot.SendCircle, 2);
+            inGrid.Children.Add(slot.SendCircle);
 
-            _followUpPill.Child = inGrid;
-            stack.Children.Add(_followUpPill);
+            slot.FollowUpPill.Child = inGrid;
+            cardStack.Children.Add(slot.FollowUpPill);
 
-            innerHost.Children.Add(stack);
-            _rimBorder.Child = innerHost;
-            Content = _rimBorder;
+            innerHost.Children.Add(cardStack);
+            slot.Rim.Child = innerHost;
+            return slot;
+        }
+
+        private void BuildQuickChatPill(LinearGradientBrush outerRim, LinearGradientBrush bevelBrush)
+        {
+            _quickChatRim = new Border
+            {
+                Width = 280,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                CornerRadius = new CornerRadius(20),
+                Background = B("#E6202020"),
+                BorderBrush = outerRim,
+                BorderThickness = new Thickness(1),
+                Visibility = Visibility.Collapsed,
+                Effect = new DropShadowEffect { BlurRadius = 16, ShadowDepth = 3, Direction = 270, Color = Colors.Black, Opacity = 0.35 }
+            };
+            var host = new Grid();
+            host.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(19),
+                BorderBrush = bevelBrush,
+                BorderThickness = new Thickness(1),
+                IsHitTestVisible = false
+            });
+            var row = new Grid { Margin = new Thickness(14, 6, 6, 6) };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var wrap = new Grid();
+            _quickPlaceholder = new TextBlock
+            {
+                Text = "Ask Claude…",
+                FontSize = 13,
+                Foreground = B("#8E8B82"),
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false
+            };
+            _quickInputBox = new TextBox
+            {
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Foreground = B("#F6F5F0"),
+                CaretBrush = B("#D87656"),
+                FontSize = 13,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                AcceptsReturn = false,
+                MaxLength = 4000,
+                MinHeight = 24
+            };
+            _quickInputBox.TextChanged += (s, e) => RefreshQuickPlaceholder();
+            _quickInputBox.PreviewKeyDown += (s, e) =>
+            {
+                if (e.Key == Key.Enter) { e.Handled = true; SubmitQuickInput(); }
+                else if (e.Key == Key.Escape) { e.Handled = true; _onCollapseComposer(); }
+            };
+            wrap.Children.Add(_quickPlaceholder);
+            wrap.Children.Add(_quickInputBox);
+            Grid.SetColumn(wrap, 0);
+            row.Children.Add(wrap);
+
+            _quickSendCircle = new Border
+            {
+                Width = 26,
+                Height = 26,
+                CornerRadius = new CornerRadius(13),
+                Background = B("#20FFFFFF"),
+                Cursor = Cursors.Hand,
+                Margin = new Thickness(6, 0, 0, 0)
+            };
+            _quickSendCircle.Child = new TextBlock
+            {
+                Text = "↑",
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = B("#F5F4EE"),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, -1, 0, 0)
+            };
+            _quickSendCircle.MouseLeftButtonDown += (s, e) => { e.Handled = true; SubmitQuickInput(); };
+            Grid.SetColumn(_quickSendCircle, 1);
+            row.Children.Add(_quickSendCircle);
+
+            host.Children.Add(row);
+            _quickChatRim.Child = host;
         }
 
         private Border MakeCircleAction(string sym, string tip, Action onClick)
@@ -430,138 +641,250 @@ namespace ClawdPet
             return b;
         }
 
-        private void AcceptSuggestion()
+        private void OnBubbleMouseWheel(object sender, MouseWheelEventArgs e)
         {
-            if (string.IsNullOrEmpty(_suggestion)) return;
-            _inputBox.Text = _suggestion;
-            _inputBox.CaretIndex = _inputBox.Text.Length;
-            _inputBox.Focus();
-            RefreshPlaceholderVisual();
+            if (_totalTaskCount <= 1) return;
+            e.Handled = true;
+            if (!_stackExpanded)
+            {
+                if (e.Delta > 0) _onToggleStack(true);
+                return;
+            }
+            int maxOff = Math.Max(0, _totalTaskCount - MaxVisibleCards);
+            if (maxOff > 0)
+            {
+                if (e.Delta > 0 && _scrollOffset > 0)
+                {
+                    _scrollOffset--;
+                    ReapplyCurrentTasks();
+                }
+                else if (e.Delta < 0)
+                {
+                    if (_scrollOffset < maxOff)
+                    {
+                        _scrollOffset++;
+                        ReapplyCurrentTasks();
+                    }
+                    else
+                    {
+                        _onToggleStack(false);
+                    }
+                }
+            }
+            else if (e.Delta < 0)
+            {
+                _onToggleStack(false);
+            }
         }
 
-        private void RefreshPlaceholderVisual()
+        private void ReapplyCurrentTasks()
         {
-            bool empty = string.IsNullOrEmpty(_inputBox.Text);
-            bool hasSug = !string.IsNullOrEmpty(_suggestion);
-            _placeholderText.Text = hasSug ? _suggestion : (_showStatusMode ? "Follow up" : "Ask Claude…");
-            _placeholderText.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
-            _tabBadge.Visibility = (empty && hasSug) ? Visibility.Visible : Visibility.Collapsed;
-            _sendCircle.Background = empty ? B("#20FFFFFF") : B("#D87656");
+            UpdateTasks(_lastTasks, _stackExpanded, _composerOpen, _composerSessionKey, _anchorRightX, _anchorBottomY, _composerOpenedAt);
         }
 
-        private void SubmitInput()
+        private static void AcceptSlotSuggestion(CardSlot slot)
         {
-            string t = (_inputBox.Text ?? "").Trim();
+            if (string.IsNullOrEmpty(slot.Suggestion)) return;
+            slot.InputBox.Text = slot.Suggestion;
+            slot.InputBox.CaretIndex = slot.InputBox.Text.Length;
+            slot.InputBox.Focus();
+            RefreshSlotPlaceholder(slot);
+        }
+
+        private static void RefreshSlotPlaceholder(CardSlot slot)
+        {
+            bool empty = string.IsNullOrEmpty(slot.InputBox.Text);
+            bool hasSug = !string.IsNullOrEmpty(slot.Suggestion);
+            slot.PlaceholderText.Text = hasSug ? slot.Suggestion : "Follow up";
+            slot.PlaceholderText.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+            slot.TabBadge.Visibility = (empty && hasSug) ? Visibility.Visible : Visibility.Collapsed;
+            slot.SendCircle.Background = empty ? B("#20FFFFFF") : B("#D87656");
+        }
+
+        private void SubmitSlotInput(CardSlot slot)
+        {
+            string t = (slot.InputBox.Text ?? "").Trim();
             if (string.IsNullOrEmpty(t)) return;
-            _inputBox.Text = "";
-            _suggestion = "";
-            RefreshPlaceholderVisual();
-            _onSend(t);
+            slot.InputBox.Text = "";
+            slot.Suggestion = "";
+            RefreshSlotPlaceholder(slot);
+            _onSend(slot.SessionKey, slot.Title, t);
         }
 
-        public void StepShimmer(bool working)
+        private void RefreshQuickPlaceholder()
         {
-            if (!working) return;
-            _starAngle = (_starAngle + 14.0) % 360.0;
-            _starburstRotate.Angle = _starAngle;
+            bool empty = string.IsNullOrEmpty(_quickInputBox.Text);
+            _quickPlaceholder.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+            _quickSendCircle.Background = empty ? B("#20FFFFFF") : B("#D87656");
+        }
 
-            // 5-second cadence shimmer: smooth sweep during first 40%, calm rest for 60%
+        private void SubmitQuickInput()
+        {
+            string t = (_quickInputBox.Text ?? "").Trim();
+            if (string.IsNullOrEmpty(t)) return;
+            _quickInputBox.Text = "";
+            RefreshQuickPlaceholder();
+            _onSend("", "", t);
+        }
+
+        public void StepShimmer(bool anyWorking)
+        {
+            if (!anyWorking) return;
+            _starAngle = (_starAngle + 14.0) % 360.0;
             _shimmerPhase = (_shimmerPhase + 0.026) % 1.0;
+
+            double o0 = 1.0, o1 = 1.0, o2 = 1.0;
             if (_shimmerPhase <= 0.40)
             {
                 double t = _shimmerPhase / 0.40;
                 double p = -0.20 + t * 1.40;
-                _shimmerBrush.GradientStops[0].Offset = Math.Max(0.0, Math.Min(1.0, p - 0.16));
-                _shimmerBrush.GradientStops[1].Offset = Math.Max(0.0, Math.Min(1.0, p));
-                _shimmerBrush.GradientStops[2].Offset = Math.Max(0.0, Math.Min(1.0, p + 0.16));
+                o0 = Math.Max(0.0, Math.Min(1.0, p - 0.16));
+                o1 = Math.Max(0.0, Math.Min(1.0, p));
+                o2 = Math.Max(0.0, Math.Min(1.0, p + 0.16));
             }
-            else
+
+            for (int i = 0; i < MaxVisibleCards; i++)
             {
-                _shimmerBrush.GradientStops[0].Offset = 1.0;
-                _shimmerBrush.GradientStops[1].Offset = 1.0;
-                _shimmerBrush.GradientStops[2].Offset = 1.0;
+                var slot = _slots[i];
+                if (slot.Rim.Visibility != Visibility.Visible) continue;
+                if (slot.IsWorking) slot.StarburstRotate.Angle = _starAngle;
+                if (slot.UseShimmer)
+                {
+                    slot.ShimmerBrush.GradientStops[0].Offset = o0;
+                    slot.ShimmerBrush.GradientStops[1].Offset = o1;
+                    slot.ShimmerBrush.GradientStops[2].Offset = o2;
+                }
             }
         }
 
-        public void UpdateContent(
-            bool showStatus,
+        public void UpdateTasks(
+            List<ClawdTaskItem> tasks,
+            bool stackExpanded,
             bool composerOpen,
-            string title,
-            string inlineIcon,
-            string iconColor,
-            string subtitle,
-            bool useShimmer,
-            string suggestion,
+            string composerSessionKey,
             double anchorRightX,
             double anchorBottomY,
             DateTime openedAt)
         {
             bool wasComposer = _composerOpen;
+            string prevComposerKey = _composerSessionKey;
+            _lastTasks = tasks ?? new List<ClawdTaskItem>();
+            _totalTaskCount = _lastTasks.Count;
+            _stackExpanded = stackExpanded && _totalTaskCount > 1;
             _composerOpen = composerOpen;
-            _showStatusMode = showStatus;
-            _suggestion = (suggestion ?? "").Trim();
+            _composerSessionKey = composerSessionKey;
             _composerOpenedAt = openedAt;
             _anchorRightX = anchorRightX;
             _anchorBottomY = anchorBottomY;
 
-            _statusBlock.Visibility = showStatus ? Visibility.Visible : Visibility.Collapsed;
-            _titleText.Text = title;
-            if (!string.IsNullOrEmpty(inlineIcon))
+            // Mode 0: Idle QuickChat pill
+            if (_totalTaskCount == 0)
             {
-                _starburstCanvas.Visibility = Visibility.Collapsed;
-                _inlineIconText.Text = inlineIcon;
-                _inlineIconText.Foreground = B(iconColor);
-                _inlineIconText.Visibility = Visibility.Visible;
+                _deckHost.Visibility = Visibility.Collapsed;
+                _quickChatRim.Visibility = composerOpen ? Visibility.Visible : Visibility.Collapsed;
+                RefreshQuickPlaceholder();
+
+                if (!IsVisible) Show();
+                Reposition();
+
+                if (composerOpen && !wasComposer)
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        try { Activate(); _quickInputBox.Focus(); } catch { }
+                    }), DispatcherPriority.Loaded);
+                }
+                return;
             }
-            else if (showStatus)
+
+            _quickChatRim.Visibility = Visibility.Collapsed;
+            _deckHost.Visibility = Visibility.Visible;
+
+            int maxOff = _stackExpanded ? Math.Max(0, _totalTaskCount - MaxVisibleCards) : 0;
+            if (_scrollOffset > maxOff) _scrollOffset = maxOff;
+            if (_scrollOffset < 0) _scrollOffset = 0;
+
+            bool showDeck1 = (_totalTaskCount >= 2 && !_stackExpanded);
+            bool showDeck2 = (_totalTaskCount >= 3 && !_stackExpanded);
+            _deckBack1.Visibility = showDeck1 ? Visibility.Visible : Visibility.Collapsed;
+            _deckBack2.Visibility = showDeck2 ? Visibility.Visible : Visibility.Collapsed;
+
+            if (showDeck2)
             {
-                _inlineIconText.Visibility = Visibility.Collapsed;
-                _starburstCanvas.Visibility = Visibility.Visible;
+                _deckBack2.Margin = new Thickness(0, 0, 0, 0);
+                _deckBack1.Margin = new Thickness(0, 6, 0, 0);
+                _cardsPanel.Margin = new Thickness(0, 12, 0, 0);
+            }
+            else if (showDeck1)
+            {
+                _deckBack1.Margin = new Thickness(0, 0, 0, 0);
+                _cardsPanel.Margin = new Thickness(0, 6, 0, 0);
             }
             else
             {
-                _inlineIconText.Visibility = Visibility.Collapsed;
-                _starburstCanvas.Visibility = Visibility.Collapsed;
+                _cardsPanel.Margin = new Thickness(0);
             }
 
-            _subtitleText.Text = subtitle;
-            _subtitleText.Foreground = useShimmer ? (Brush)_shimmerBrush : B("#B5B1A8");
-            _followUpPill.Visibility = composerOpen ? Visibility.Visible : Visibility.Collapsed;
+            int slotsToShow = _stackExpanded ? Math.Min(MaxVisibleCards, _totalTaskCount - _scrollOffset) : 1;
+            CardSlot newlyFocusedSlot = null;
 
-            if (composerOpen && !showStatus)
+            for (int i = 0; i < MaxVisibleCards; i++)
             {
-                Width = 316; // 280px single-row quick-chat pill + 18px shadow margin each side
-                _rimBorder.CornerRadius = new CornerRadius(20);
-                _sheenOverlay.CornerRadius = new CornerRadius(19);
-                _followUpPill.Background = Brushes.Transparent;
-                _followUpPill.Margin = new Thickness(0);
-                _followUpPill.Padding = new Thickness(14, 6, 6, 6);
+                var slot = _slots[i];
+                if (i >= slotsToShow)
+                {
+                    slot.Rim.Visibility = Visibility.Collapsed;
+                    slot.ComposerActive = false;
+                    continue;
+                }
+
+                var item = _lastTasks[_stackExpanded ? (_scrollOffset + i) : 0];
+                slot.Rim.Visibility = Visibility.Visible;
+                slot.Rim.Margin = (i == 0) ? new Thickness(0) : new Thickness(0, 8, 0, 0);
+
+                slot.SessionKey = item.SessionKey;
+                slot.Title = item.Title;
+                slot.RequestSeq = item.RequestSeq;
+                slot.IsWorking = item.Active;
+                slot.UseShimmer = item.UseShimmer;
+                slot.Suggestion = (item.Suggestion ?? "").Trim();
+
+                slot.TitleText.Text = item.Title;
+                if (!string.IsNullOrEmpty(item.InlineIcon))
+                {
+                    slot.StarburstCanvas.Visibility = Visibility.Collapsed;
+                    slot.InlineIconText.Text = item.InlineIcon;
+                    slot.InlineIconText.Foreground = B(item.IconColor);
+                    slot.InlineIconText.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    slot.InlineIconText.Visibility = Visibility.Collapsed;
+                    slot.StarburstCanvas.Visibility = Visibility.Visible;
+                }
+                slot.SubtitleText.Text = item.Subtitle;
+                slot.SubtitleText.Foreground = item.UseShimmer ? (Brush)slot.ShimmerBrush : B("#B5B1A8");
+
+                slot.DismissBtn.Visibility = !item.Active ? Visibility.Visible : Visibility.Collapsed;
+
+                bool showSlotComposer = composerOpen && string.Equals(item.SessionKey, composerSessionKey, StringComparison.Ordinal);
+                slot.ComposerActive = showSlotComposer;
+                slot.FollowUpPill.Visibility = showSlotComposer ? Visibility.Visible : Visibility.Collapsed;
+                RefreshSlotPlaceholder(slot);
+
+                if (showSlotComposer && (!wasComposer || prevComposerKey != composerSessionKey))
+                    newlyFocusedSlot = slot;
             }
-            else if (composerOpen)
-            {
-                Width = 366;
-                _rimBorder.CornerRadius = new CornerRadius(28);
-                _sheenOverlay.CornerRadius = new CornerRadius(27);
-                _followUpPill.Background = B("#2C2C2E");
-                _followUpPill.Margin = new Thickness(14, 0, 14, 14);
-                _followUpPill.Padding = new Thickness(12, 6, 6, 6);
-            }
-            else
-            {
-                Width = 366;
-                _rimBorder.CornerRadius = new CornerRadius(28);
-                _sheenOverlay.CornerRadius = new CornerRadius(27);
-            }
-            RefreshPlaceholderVisual();
 
             if (!IsVisible) Show();
             Reposition();
 
-            if (composerOpen && !wasComposer)
+            if (newlyFocusedSlot != null)
             {
+                var target = newlyFocusedSlot;
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    try { Activate(); _inputBox.Focus(); } catch { }
+                    try { Activate(); target.InputBox.Focus(); } catch { }
                 }), DispatcherPriority.Loaded);
             }
         }
@@ -586,11 +909,13 @@ namespace ClawdPet
             if (top + h > wa.Bottom + 12) top = Math.Max(wa.Top - 6, wa.Bottom - h + 12);
             Left = Math.Round(left);
             Top = Math.Round(top);
+            EnsureTopmost();
         }
 
         public void HideBubble()
         {
             _composerOpen = false;
+            _composerSessionKey = null;
             if (IsVisible) Hide();
         }
 
